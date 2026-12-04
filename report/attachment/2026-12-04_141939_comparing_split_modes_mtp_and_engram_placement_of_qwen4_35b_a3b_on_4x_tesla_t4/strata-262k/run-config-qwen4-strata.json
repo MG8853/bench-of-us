@@ -19,7 +19,7 @@
     "--prefill",
     "4096",
     "--spec",
-    "2",
+    "4",
     "--max-context",
     "262144",
     "--kv",
@@ -27,7 +27,11 @@
     "--vram-reserve-mib",
     "512",
     "--gpu",
-    "0,1,2,3"
+    "0,1,2,3",
+    "--mtp",
+    "~/models/qwen4/mtp/rt",
+    "--spec-min-p",
+    "0.5"
   ],
   "gpu": [
     0,

@@ -5,7 +5,7 @@
 
 ## 概要
 
-Qwen4-35B-A3B（メイン ~35B / active ~3.8B の MoE、Per-Layer N-gram Embedding（engram）~20.5B を含む総 ~56B、MTP head 内蔵、1M コンテキスト）を Tesla T4 × 4（15 GB / 枚）で計測した。モデルは Unsloth Dynamic v3.1 の **UD-Q4_K_XL**（本体 24.7 GB + engram 11.5 GB = 36.2 GB、MTP head は本体 GGUF に内蔵）。llama-split-bench で 262k コンテキストまで layer / tensor 分割・MTP あり / なし・engram（`per_layer_token_embd`）GPU 載せ / CPU 載せを比較した。vLLM・SGLang・TokenSpeed は T4 では動作せず、Strata は **PR #7774（Qwen4-35B-A3B の q4_lite 対応、未マージ）を取り込んだ改造版**で動作させた（下記「推論エンジン試行」「Strata（改造版）での計測」）。decode は llama.cpp の tensor 分割 + MTP が **65.4 t/s（32k）〜 37.1 t/s（258k）**、prefill は改造版 Strata が **2,082 t/s（32k）〜 2,133 t/s（258k）** で llama.cpp の 2.2〜7.9 倍。MTP は decode を layer で最大 3.2 倍 / tensor で最大 2.0 倍加速する一方、prefill は MTP 有効化で 1.2〜1.4 倍遅くなる。
+Qwen4-35B-A3B（メイン ~35B / active ~3.8B の MoE、Per-Layer N-gram Embedding（engram）~20.5B を含む総 ~56B、MTP head 内蔵、1M コンテキスト）を Tesla T4 × 4（15 GB / 枚）で計測した。モデルは Unsloth Dynamic v3.1 の **UD-Q4_K_XL**（本体 24.7 GB + engram 11.5 GB = 36.2 GB、MTP head は本体 GGUF に内蔵）。llama-split-bench で 262k コンテキストまで layer / tensor 分割・MTP あり / なし・engram（`per_layer_token_embd`）GPU 載せ / CPU 載せを比較した。vLLM・SGLang・TokenSpeed は T4 では動作せず、Strata は **PR #7774（Qwen4-35B-A3B の q4_lite 対応、未マージ）を取り込んだ改造版**で動作させた（下記「推論エンジン試行」「Strata（改造版）での計測」）。decode は 32k では llama.cpp の tensor 分割 + MTP が **65.4 t/s** で最速、258k では改造版 Strata の **MTP sidecar 付き 38.1 t/s** が最速（llama.cpp の 37.1 を僅かに上回る）。prefill は改造版 Strata が **2,043〜2,452 t/s** で llama.cpp の 2.1〜7.7 倍。llama.cpp の MTP は decode を layer で最大 3.2 倍 / tensor で最大 2.0 倍加速する一方 prefill を 1.2〜1.4 倍遅くするが、Strata では prefill へのペナルティはほぼない。
 
 ## ハードウェア
 
@@ -166,9 +166,9 @@ python -m serve.server --engine strata --config qwen4-strata.json --port 8080
 #   layer split across GPUs [0, 1, 2, 3] (auto)、cards 7.9 / 8.4 / 8.7 / 9.6 GiB 使用
 ```
 
-条件: llama.cpp 計測と同一の unsloth UD-Q4_K_XL ファイル（trunk view 化）。測定は `/v1/chat/completions` のエンジン自身の `timings`（`prompt_per_second` = prefill、`predicted_per_second` = decode）、filler 読み + 生成 200 トークン（短文は 1〜200）、`--kv int8`、drafting なし（MTP sidecar は未変換。`--spec 2` の suffix/lookup drafting は動作、draft 3〜9 トークン中 0〜3 採択）。
+条件: llama.cpp 計測と同一の unsloth UD-Q4_K_XL ファイル（trunk view 化）。測定は `/v1/chat/completions` のエンジン自身の `timings`（`prompt_per_second` = prefill、`predicted_per_second` = decode）、filler 読み + 生成 200 トークン（短文は 1〜200）、`--kv int8`。drafting は 2 段階で計測: ①なし（`--spec 2` の suffix/lookup drafting、draft 3〜9 トークン中 0〜3 採択）②**公式 MTP sidecar を `tools/mtp_qwen4_rt.py` で変換した drafter runtime**（`dense.bin` 1.15 GB + `experts.bin` 0.86 GB）を `--mtp mtp/rt --spec 4 --spec-min-p 0.5` で接続（draft 4〜6 トークン中 2〜3 採択、~50%）。
 
-| depth（実測 prompt_n） | prefill t/s | decode t/s |
+| depth（実測 prompt_n） | prefill t/s | decode t/s（drafting なし） |
 |--------|------|------|
 | 349 | 301.6 | 51.8 |
 | 1,250 | 801.0 | 54.3 |
@@ -179,18 +179,31 @@ python -m serve.server --engine strata --config qwen4-strata.json --port 8080
 | 116,328 | 2,413.0 | 35.8 |
 | 153,138 | 2,133.3 | 33.5 |
 
+### MTP sidecar 接続の結果（decode t/s）
+
+| depth（実測 prompt_n） | drafting なし | MTP sidecar（`--spec 4`） | 差 |
+|--------|------:|------:|------:|
+| 347 | 52.4 | 52.9 | +1% |
+| 19,007 | 38.1 | 40.1 | +5% |
+| 37,997 | 38.0 | 39.9 | +5% |
+| 75,978 | 37.6 | 38.9 | +3% |
+| 116,328 | 35.8 | 38.4 | +7% |
+| 153,138 | 33.5 | 38.1 | +14% |
+
+MTP 接続でも prefill へのペナルティはほぼない（32k: 2,081.9 → 2,042.9、258k: 2,133.3 → 2,099.0。llama.cpp では MTP 有効化で prefill が 1.2〜1.4 倍遅くなるのと対照的）。深度が深いほど MTP の利益が大きい（258k で +14%）。
+
 llama.cpp 計測との比較（近い深度。llama.cpp は 1,000 トークン生成の定常 decode、Strata は 200 トークン生成なので decode の厳密同条件ではない）:
 
-| depth | Strata prefill | llama.cpp layer prefill | llama.cpp tensor prefill | Strata decode | llama.cpp tensor decode（MTP あり） |
+| depth | Strata prefill（MTP あり） | llama.cpp layer prefill | llama.cpp tensor prefill | Strata decode（MTP sidecar） | llama.cpp tensor decode（MTP あり） |
 |--------|------:|------:|------:|------:|------:|
-| 〜32k | 2,081.9 | 1,132.7 | 964.6 | 38.1 | 65.39 |
-| 〜128k | 2,452.1 | 557.6 | 500.9 | 37.6 | 49.61 |
-| 〜258k | 2,133.3 | 293.2 | 271.7 | 33.5 | 37.13 |
+| 〜32k | 2,042.9 | 1,132.7 | 964.6 | 40.1 | 65.39 |
+| 〜128k | 2,409.1 | 557.6 | 500.9 | 38.9 | 49.61 |
+| 〜258k | 2,099.0 | 293.2 | 271.7 | 38.1 | 37.13 |
 
-- **prefill は Strata が圧倒**: tensor 比で 2.2 倍（32k）→ 4.9 倍（128k）→ **7.9 倍（258k）**。深度が深いほど差が開く。
-- **decode は深度にほぼ鈍感**（51.8 → 33.5、258k でも 33.5 t/s）。llama.cpp の layer 分割（20.9）より 60% 速いが、tensor 分割 + MTP（37.1）には及ばない。
-- MTP sidecar の変換（`tools/mtp_qwen4_rt.py`、PR に付属）で decode +15〜27% の余地がある（PR の 2x V100 実績）。今回は未実施。
-- メモリ: expert arena 19.9 GiB を RAM（232 GiB のうち）、expert cache 9.9〜10.6 GiB を VRAM、各カード 7.9〜9.6 GiB 使用。
+- **prefill は Strata が圧倒**: tensor 比で 2.1 倍（32k）→ 4.8 倍（128k）→ **7.7 倍（258k）**。深度が深いほど差が開く。
+- **decode は深度にほぼ鈍感**（52.9 → 38.1）。32k〜196k では llama.cpp の tensor 分割 + MTP が先行するが、**258k では Strata MTP 38.1 t/s が llama.cpp 37.1 を僅かに上回った**。
+- MTP sidecar の変換（`tools/mtp_qwen4_rt.py`、PR に付属）で decode は 258k で +14% となり llama.cpp tensor+MTP（37.1 t/s）を僅かに上回った。採択率 ~50%（draft 4〜6 中 2〜3）。
+- メモリ: expert arena 19.9 GiB を RAM（232 GiB のうち）、expert cache 9.9〜10.6 GiB を VRAM、各カード 7.9〜9.6 GiB 使用。MTP drafter は PR 記載の ~1.96 GiB 相当（dense.bin 1.15 GB + experts.bin 0.86 GB）。
 
 ### 所感
 
@@ -212,3 +225,4 @@ llama.cpp 計測との比較（近い深度。llama.cpp は 1,000 トークン�
 - [engram CPU run の結果](attachment/2026-12-04_141939_comparing_split_modes_mtp_and_engram_placement_of_qwen4_35b_a3b_on_4x_tesla_t4/engram-cpu/results-layer.json)（図は single モード起動失敗のため未生成）
 - [サーバ起動引数（MTP あり layer）](attachment/2026-12-04_141939_comparing_split_modes_mtp_and_engram_placement_of_qwen4_35b_a3b_on_4x_tesla_t4/mtp-262k/argv-layer.txt)
 - [Strata（改造版）の深度ラダー結果](attachment/2026-12-04_141939_comparing_split_modes_mtp_and_engram_placement_of_qwen4_35b_a3b_on_4x_tesla_t4/strata-262k/results-strata-ladder.json)、[run config](attachment/2026-12-04_141939_comparing_split_modes_mtp_and_engram_placement_of_qwen4_35b_a3b_on_4x_tesla_t4/strata-262k/run-config-qwen4-strata.json)、[計測スクリプト](attachment/2026-12-04_141939_comparing_split_modes_mtp_and_engram_placement_of_qwen4_35b_a3b_on_4x_tesla_t4/strata-262k/strata_ladder.py)
+- [Strata（改造版）の MTP sidecar 接続時の深度ラダー結果](attachment/2026-12-04_141939_comparing_split_modes_mtp_and_engram_placement_of_qwen4_35b_a3b_on_4x_tesla_t4/strata-262k/results-strata-ladder-mtp.json)
