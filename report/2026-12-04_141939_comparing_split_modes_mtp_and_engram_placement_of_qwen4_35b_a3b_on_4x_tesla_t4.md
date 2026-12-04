@@ -216,6 +216,23 @@ llama.cpp 計測との比較（近い深度。llama.cpp は 1,000 トークン�
 - MTP なしと MTP ありを比較した初回 run（`qwen4-35b-q4-nomtp-262k`）は `SPEC_ARGS` の環境変数上書きが効かず（`${SPEC_ARGS:-default}` は空文字列をデフォルト扱いする）、MTP ありのまま回ってしまったため、本レポートの MTP なし値は `bench.local.conf` で `SPEC_ARGS=""` を有効化した別 run（`qwen4-35b-q4-nomtp2-262k`）の値である。
 - **改造版 Strata（PR #7774）は Qwen4 の新世代ハイブリッド（GDN + QSA + PLE）を T4 で動かすもう一つの現実解になった**: prefill は llama.cpp の最大 7.9 倍（258k で 2,133 t/s）。decode は深度に鈍感で 258k でも 33.5 t/s（llama.cpp layer 比 +60%）だが、MTP sidecar 変換（`tools/mtp_qwen4_rt.py`、未実施）で更に伸びる余地がある。Terminal のカタログ照合を通すには feed 側の `qwen4exp_q4_lite` family 登録が必要（`strata_control/shape_engine.py` に仕組みあり）。本計測では serve を `serve/server.py` に手書き run config で直接渡して回避した。
 
+### decode チューニングの試行（目標 100 t/s）
+
+decode を 100 t/s に上げるため、採れるレバーをすべて試した。llama.cpp は tensor 分割 + MTP（draft n-max 2）、depth 32k で比較:
+
+| 試行 | 構成 | depth 11 decode | depth 32k decode | 結果 |
+|------|------|------:|------:|------|
+| 基準 | llama.cpp tensor + MTP（draft n-max 2） | 76.27 | 65.39 | 最良 |
+| draft 窓拡大 | `--spec-draft-n-max 4` | 68.5 | 50.66 | 悪化（1 ブロック MTP の自己回帰ドラフトは採択率が急落し verify 窓のコストが勝る） |
+| FORCE_MMQ | `GGML_CUDA_FORCE_MMQ=ON` で再ビルド（Turing の int8 tensor core） | 75.78 | 65.32 | 変化なし（Q4_K の decode は既に MMQ 相当の経路） |
+| Strata 窓拡大 | `--spec 8 --spec-min-p 0.3` | — | 37.9〜39.9 | 変化なし（draft_n はエンジン側で 4〜6 に制限される） |
+| Strata 4 並列 | `parallel: 4`（batch スロット） | — | aggregate 測定不能 | スロット未稼働。per-stream が 0.5〜31 t/s で激しく不均一（リクエストの直列化） |
+
+- llama.cpp では **65.4 t/s（32k）〜 76.3 t/s（短 depth）がこの構成の decode 上限**で、100 t/s には届かなかった。
+- Strata の decode 上限は **40.1 t/s（32k、MTP sidecar）**。expert cache が VRAM の半分（5,090 / 10,240 ペア）しか載らず、残りを RAM arena → PCIe 8.1 GB/s（T4 単体帯域の 1/40）で補填するのが律速。
+- 1 トークンあたりの重み読み ~2.6 GB に対し、4 枚合計 1,280 GB/s から出せる理論値は ~490 t/s。実測 65〜76 t/s は効率 13〜16% で、この効率の壁を llama.cpp / Strata の現行カーネルでは突破できなかった。
+- decode 上限を上げる現実的な道は帯域の広いカード: V100-PCIE 900 GB/s（PR 実績 101.7 t/s）、RTX 5090 1,792 GB/s（llama.cpp 216 t/s の外部報告）。
+
 ## 添付
 
 - [MTP あり run の run-info.json](attachment/2026-12-04_141939_comparing_split_modes_mtp_and_engram_placement_of_qwen4_35b_a3b_on_4x_tesla_t4/mtp-262k/run-info.json)
