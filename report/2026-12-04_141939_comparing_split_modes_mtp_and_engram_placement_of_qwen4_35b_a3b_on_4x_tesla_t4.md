@@ -5,7 +5,7 @@
 
 ## 概要
 
-Qwen4-35B-A3B（メイン ~35B / active ~3.8B の MoE、Per-Layer N-gram Embedding（engram）~20.5B を含む総 ~56B、MTP head 内蔵、1M コンテキスト）を Tesla T4 × 4（15 GB / 枚）で計測した。モデルは Unsloth Dynamic v3.1 の **UD-Q4_K_XL**（本体 24.7 GB + engram 11.5 GB = 36.2 GB、MTP head は本体 GGUF に内蔵）。llama-split-bench で 262k コンテキストまで layer / tensor 分割・MTP あり / なし・engram（`per_layer_token_embd`）GPU 載せ / CPU 載せを比較した。vLLM・SGLang・TokenSpeed も試したが、いずれも T4 では動作せず（下記「推論エンジン試行」）、llama.cpp が唯一の実行エンジンだった。decode は tensor 分割 + MTP で **65.4 t/s（32k）〜 37.1 t/s（258k）**。MTP は decode を layer で最大 3.2 倍 / tensor で最大 2.0 倍加速する一方、prefill は MTP 有効化で 1.2〜1.4 倍遅くなる。
+Qwen4-35B-A3B（メイン ~35B / active ~3.8B の MoE、Per-Layer N-gram Embedding（engram）~20.5B を含む総 ~56B、MTP head 内蔵、1M コンテキスト）を Tesla T4 × 4（15 GB / 枚）で計測した。モデルは Unsloth Dynamic v3.1 の **UD-Q4_K_XL**（本体 24.7 GB + engram 11.5 GB = 36.2 GB、MTP head は本体 GGUF に内蔵）。llama-split-bench で 262k コンテキストまで layer / tensor 分割・MTP あり / なし・engram（`per_layer_token_embd`）GPU 載せ / CPU 載せを比較した。vLLM・SGLang・TokenSpeed・Strata も試したが、いずれも T4 では動作せず（下記「推論エンジン試行」）、llama.cpp が唯一の実行エンジンだった。decode は tensor 分割 + MTP で **65.4 t/s（32k）〜 37.1 t/s（258k）**。MTP は decode を layer で最大 3.2 倍 / tensor で最大 2.0 倍加速する一方、prefill は MTP 有効化で 1.2〜1.4 倍遅くなる。
 
 ## ハードウェア
 
@@ -104,6 +104,7 @@ engram を CPU に置くと **layer の prefill が 1.4 倍遅くなる**（32k:
 | vLLM 0.34.0（stable 最新、Python 3.14 / torch 2.14.0+cu130 で導入・import OK） | 不可。Qwen4 アーキテクチャが `vllm/model_executor/models/` に未実装（qwen3_5 まで）。加えて Qwen4-35B-A3B の公開チェックポイントは BF16（113 GB、VRAM 超過）/ FP8（sm75 非対応）/ NVFP4（sm100 専用）のみで、T4 対応の AWQ / GPTQ int4 版が HF 全検索で 0 件 |
 | SGLang | 不可。main に `qwen4_moe.py` が未実装（HTTP 404） |
 | TokenSpeed 0.1.1.post20261204（nightly、Python 3.13 venv で導入・`tokenspeed env` は T4 × 4 を認識） | 不可。`--model` は HF repo 形式のみで GGUF を受け付けず、公式 recipe は「single NVIDIA **Blackwell or Hopper** GPU」＋ NVFP4 KV cache 前提。Turing は対象外 |
+| Strata 0.2.25（Terminal を正式インストーラで導入） | 不可。T4（Turing sm_75）自体は ready-made engine で対応しているが、対応モデルは Qwen3.8-Flash-Next（variants 含む）/ Qwen3.6-35B-A3B / Ornith-1.5-35B-A3B / Tencent Hy4-Flash / Inkling-2-Mini で **Qwen4-35B-A3B はカタログ外**。`strata models import --plan` は本モデルの GGUF の `architecture: qwen4exp`（Flash-Next と同名のアーキ系統）を正しく読むが、カタログ照合で `not a model size Strata knows`（`unrecognized_or_unsupported_model_variant`）となり採用できない。Unsloth UD-Q4_K_XL の採用パスは Flash-Next 125B 専用の固定 4 shard 構成（revision `38bb39e`、SHA-256 ピン留め、48 層 / 24,576 エキスパート前提）で、Qwen4-35B-A3B（2 shard / 912 tensors / 40 層）とは非互換。`--model-path` の独自 GGUF 指定も「a model Strata runs」の量子化に限られるため迂回も不可 |
 
 llama.cpp 以外のエンジンは Qwen4 の day-0 対応謳い文句に対し、stable / main にはまだ Qwen4 実装が届いておらず、T4（sm75）で載る量子化フォーマットも存在しない。現状、Qwen4-35B-A3B をローカル T4 で動かす現実解は llama.cpp 一択。
 
