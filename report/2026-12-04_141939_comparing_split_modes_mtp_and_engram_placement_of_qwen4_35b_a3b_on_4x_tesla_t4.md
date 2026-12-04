@@ -5,7 +5,7 @@
 
 ## 概要
 
-Qwen4-35B-A3B（メイン ~35B / active ~3.8B の MoE、Per-Layer N-gram Embedding（engram）~20.5B を含む総 ~56B、MTP head 内蔵、1M コンテキスト）を Tesla T4 × 4（15 GB / 枚）で計測した。モデルは Unsloth Dynamic v3.1 の **UD-Q4_K_XL**（本体 24.7 GB + engram 11.5 GB = 36.2 GB、MTP head は本体 GGUF に内蔵）。llama-split-bench で 262k コンテキストまで layer / tensor 分割・MTP あり / なし・engram（`per_layer_token_embd`）GPU 載せ / CPU 載せを比較した。vLLM・SGLang・TokenSpeed・Strata も試したが、いずれも T4 では動作せず（下記「推論エンジン試行」）、llama.cpp が唯一の実行エンジンだった。decode は tensor 分割 + MTP で **65.4 t/s（32k）〜 37.1 t/s（258k）**。MTP は decode を layer で最大 3.2 倍 / tensor で最大 2.0 倍加速する一方、prefill は MTP 有効化で 1.2〜1.4 倍遅くなる。
+Qwen4-35B-A3B（メイン ~35B / active ~3.8B の MoE、Per-Layer N-gram Embedding（engram）~20.5B を含む総 ~56B、MTP head 内蔵、1M コンテキスト）を Tesla T4 × 4（15 GB / 枚）で計測した。モデルは Unsloth Dynamic v3.1 の **UD-Q4_K_XL**（本体 24.7 GB + engram 11.5 GB = 36.2 GB、MTP head は本体 GGUF に内蔵）。llama-split-bench で 262k コンテキストまで layer / tensor 分割・MTP あり / なし・engram（`per_layer_token_embd`）GPU 載せ / CPU 載せを比較した。vLLM・SGLang・TokenSpeed は T4 では動作せず、Strata は **PR #7774（Qwen4-35B-A3B の q4_lite 対応、未マージ）を取り込んだ改造版**で動作させた（下記「推論エンジン試行」「Strata（改造版）での計測」）。decode は llama.cpp の tensor 分割 + MTP が **65.4 t/s（32k）〜 37.1 t/s（258k）**、prefill は改造版 Strata が **2,082 t/s（32k）〜 2,133 t/s（258k）** で llama.cpp の 2.2〜7.9 倍。MTP は decode を layer で最大 3.2 倍 / tensor で最大 2.0 倍加速する一方、prefill は MTP 有効化で 1.2〜1.4 倍遅くなる。
 
 ## ハードウェア
 
@@ -104,9 +104,93 @@ engram を CPU に置くと **layer の prefill が 1.4 倍遅くなる**（32k:
 | vLLM 0.34.0（stable 最新、Python 3.14 / torch 2.14.0+cu130 で導入・import OK） | 不可。Qwen4 アーキテクチャが `vllm/model_executor/models/` に未実装（qwen3_5 まで）。加えて Qwen4-35B-A3B の公開チェックポイントは BF16（113 GB、VRAM 超過）/ FP8（sm75 非対応）/ NVFP4（sm100 専用）のみで、T4 対応の AWQ / GPTQ int4 版が HF 全検索で 0 件 |
 | SGLang | 不可。main に `qwen4_moe.py` が未実装（HTTP 404） |
 | TokenSpeed 0.1.1.post20261204（nightly、Python 3.13 venv で導入・`tokenspeed env` は T4 × 4 を認識） | 不可。`--model` は HF repo 形式のみで GGUF を受け付けず、公式 recipe は「single NVIDIA **Blackwell or Hopper** GPU」＋ NVFP4 KV cache 前提。Turing は対象外 |
-| Strata 0.2.25（Terminal を正式インストーラで導入） | 不可。T4（Turing sm_75）自体は ready-made engine で対応しているが、対応モデルは Qwen3.8-Flash-Next（variants 含む）/ Qwen3.6-35B-A3B / Ornith-1.5-35B-A3B / Tencent Hy4-Flash / Inkling-2-Mini で **Qwen4-35B-A3B はカタログ外**。`strata models import --plan` は本モデルの GGUF の `architecture: qwen4exp`（Flash-Next と同名のアーキ系統）を正しく読むが、カタログ照合で `not a model size Strata knows`（`unrecognized_or_unsupported_model_variant`）となり採用できない。Unsloth UD-Q4_K_XL の採用パスは Flash-Next 125B 専用の固定 4 shard 構成（revision `38bb39e`、SHA-256 ピン留め、48 層 / 24,576 エキスパート前提）で、Qwen4-35B-A3B（2 shard / 912 tensors / 40 層）とは非互換。`--model-path` の独自 GGUF 指定も「a model Strata runs」の量子化に限られるため迂回も不可 |
+| Strata 0.2.25（Terminal を正式インストーラで導入） | **カタログ版は不可。PR #7774（saatvik-viniak）「[Engine] qwen4exp: Qwen4-35B-A3B (q4_lite) support」を取り込んだ改造版で動作**（詳細は下の「Strata（改造版）での計測」節）。T4（Turing sm_75）は ready-made engine で対応、改造版エンジンを `STRATA_GEOMETRY=q4_lite` でソースビルドした。ただし Terminal のカタログ照合（`not a model size Strata knows`）は残るため、serve を `python -m serve.server --engine strata --config <手書き run config>` で直接起動した |
 
 llama.cpp 以外のエンジンは Qwen4 の day-0 対応謳い文句に対し、stable / main にはまだ Qwen4 実装が届いておらず、T4（sm75）で載る量子化フォーマットも存在しない。現状、Qwen4-35B-A3B をローカル T4 で動かす現実解は llama.cpp 一択。
+
+### Strata（改造版）での計測
+
+Terminal のカタログ照合は通らないため、**PR #7774 の改造コードを直接使う**構成にした。手順:
+
+1. **PR #7774 を取り込んだエンジンをビルド**（T4 = sm_75、`q4_lite` ジオメトリを明示）:
+
+```sh
+cd /home/mg8853/Strata   # git fetch origin pull/7774/head:pr-7774 && git checkout pr-7774（ac85058）
+cmake -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON \
+      -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF \
+      -DCMAKE_CUDA_ARCHITECTURES=75 -DSTRATA_GEOMETRY=q4_lite
+cmake --build build-q4lite --target strata -j 30
+```
+
+2. **trunk view への変換**（llama.cpp の融合テンソル `attn_qkv_gate` / `ssm_beta_alpha` / `hc_*_down_inject` をエンジンレイアウトに byte-exact に分割し、`block_count` 41 → 40 trunk + MTP ブロック分離）:
+
+```sh
+python3 terminal/tools/qwen4_split_gguf.py \
+    --gguf /home/mg8853/models/qwen4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+    --out  /home/mg8853/models/qwen4/qwen4-35b-a3b-trunk40.gguf
+# → 1021 tensors, trunk 40 (+1 MTP left out), 320 splits、24.1 GB
+```
+
+3. **pack と expert profile**:
+
+```sh
+python3 terminal/tools/iq_pack.py --gguf /home/mg8853/models/qwen4/qwen4-35b-a3b-trunk40.gguf \
+    --out /home/mg8853/models/qwen4/pack-trunk40 --compat-bf16
+# index.txt 901 tensors（252 served natively, arena 0.75 GiB）、dense.bin、tokenizer/
+python3 terminal/tools/make_profile.py --no-base --n-layer 40 --n-expert 256
+# 10240 ranked pairs
+```
+
+4. **run config を手書きし、serve/server.py を直接起動**（Terminal の `--model-path` はカタログ照合で弾くため）:
+
+```json
+{ "model_name": "qwen4-35b-a3b-ud-q4_k_xl-strata", "arch": "qwen4exp",
+  "exe": "/home/mg8853/Strata/build-q4lite/strata",
+  "args": ["--serve", "--pack", "…/pack-trunk40",
+           "--native", "…/qwen4-35b-a3b-trunk40.gguf",
+           "--native-dense-gguf", "…/qwen4-35b-a3b-trunk40.gguf",
+           "--ple-gguf", "…/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+           "--expert-profile", "…/terminal/data/expert-profile.bin",
+           "--expert-cache", "auto", "--prefill", "4096", "--spec", "2",
+           "--max-context", "262144", "--kv", "int8", "--vram-reserve-mib", "512",
+           "--gpu", "0,1,2,3"],
+  "gpu": [0,1,2,3],
+  "env": {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "STRATA_NO_ARENA_THP": "1", "STRATA_BF16_TC": "1"},
+  "tokenizer": "…/pack-trunk40/tokenizer", "drafting": "off",
+  "sampling": {"temperature": 0.7, "top_p": 0.9} }
+```
+
+```sh
+python -m serve.server --engine strata --config qwen4-strata.json --port 8080
+# → ready: http://127.0.0.1:8080/v1 （OpenAI / Anthropic、context 262144 tokens）
+#   layer split across GPUs [0, 1, 2, 3] (auto)、cards 7.9 / 8.4 / 8.7 / 9.6 GiB 使用
+```
+
+条件: llama.cpp 計測と同一の unsloth UD-Q4_K_XL ファイル（trunk view 化）。測定は `/v1/chat/completions` のエンジン自身の `timings`（`prompt_per_second` = prefill、`predicted_per_second` = decode）、filler 読み + 生成 200 トークン（短文は 1〜200）、`--kv int8`、drafting なし（MTP sidecar は未変換。`--spec 2` の suffix/lookup drafting は動作、draft 3〜9 トークン中 0〜3 採択）。
+
+| depth（実測 prompt_n） | prefill t/s | decode t/s |
+|--------|------|------|
+| 349 | 301.6 | 51.8 |
+| 1,250 | 801.0 | 54.3 |
+| 4,910 | 975.1 | 39.1 |
+| 19,007 | 2,081.9 | 38.1 |
+| 37,997 | 2,076.5 | 38.0 |
+| 75,978 | 2,452.1 | 37.6 |
+| 116,328 | 2,413.0 | 35.8 |
+| 153,138 | 2,133.3 | 33.5 |
+
+llama.cpp 計測との比較（近い深度。llama.cpp は 1,000 トークン生成の定常 decode、Strata は 200 トークン生成なので decode の厳密同条件ではない）:
+
+| depth | Strata prefill | llama.cpp layer prefill | llama.cpp tensor prefill | Strata decode | llama.cpp tensor decode（MTP あり） |
+|--------|------:|------:|------:|------:|------:|
+| 〜32k | 2,081.9 | 1,132.7 | 964.6 | 38.1 | 65.39 |
+| 〜128k | 2,452.1 | 557.6 | 500.9 | 37.6 | 49.61 |
+| 〜258k | 2,133.3 | 293.2 | 271.7 | 33.5 | 37.13 |
+
+- **prefill は Strata が圧倒**: tensor 比で 2.2 倍（32k）→ 4.9 倍（128k）→ **7.9 倍（258k）**。深度が深いほど差が開く。
+- **decode は深度にほぼ鈍感**（51.8 → 33.5、258k でも 33.5 t/s）。llama.cpp の layer 分割（20.9）より 60% 速いが、tensor 分割 + MTP（37.1）には及ばない。
+- MTP sidecar の変換（`tools/mtp_qwen4_rt.py`、PR に付属）で decode +15〜27% の余地がある（PR の 2x V100 実績）。今回は未実施。
+- メモリ: expert arena 19.9 GiB を RAM（232 GiB のうち）、expert cache 9.9〜10.6 GiB を VRAM、各カード 7.9〜9.6 GiB 使用。
 
 ### 所感
 
@@ -117,6 +201,7 @@ llama.cpp 以外のエンジンは Qwen4 の day-0 対応謳い文句に対し�
 - **engram は GPU 載せ一択**。layer の prefill が 1.4 倍速くなり、decode は配置差ほぼ無し。4 枚で 9.5〜10.1 GB / 枚と余裕がある。
 - 従来 KV キャッシュを持つのは QSA（疎注意）層のみで、KV q8_0 のまま 258k コンテキストまで問題なく計測できた。1M コンテキスト対応モデルを 15 GB のカード 4 枚（合計 60 GB）で 258k まで伸ばせるのはこのハイブリッド構造の恩恵が大きい。
 - MTP なしと MTP ありを比較した初回 run（`qwen4-35b-q4-nomtp-262k`）は `SPEC_ARGS` の環境変数上書きが効かず（`${SPEC_ARGS:-default}` は空文字列をデフォルト扱いする）、MTP ありのまま回ってしまったため、本レポートの MTP なし値は `bench.local.conf` で `SPEC_ARGS=""` を有効化した別 run（`qwen4-35b-q4-nomtp2-262k`）の値である。
+- **改造版 Strata（PR #7774）は Qwen4 の新世代ハイブリッド（GDN + QSA + PLE）を T4 で動かすもう一つの現実解になった**: prefill は llama.cpp の最大 7.9 倍（258k で 2,133 t/s）。decode は深度に鈍感で 258k でも 33.5 t/s（llama.cpp layer 比 +60%）だが、MTP sidecar 変換（`tools/mtp_qwen4_rt.py`、未実施）で更に伸びる余地がある。Terminal のカタログ照合を通すには feed 側の `qwen4exp_q4_lite` family 登録が必要（`strata_control/shape_engine.py` に仕組みあり）。本計測では serve を `serve/server.py` に手書き run config で直接渡して回避した。
 
 ## 添付
 
@@ -126,3 +211,4 @@ llama.cpp 以外のエンジンは Qwen4 の day-0 対応謳い文句に対し�
 - [MTP なし run の run-info.json](attachment/2026-12-04_141939_comparing_split_modes_mtp_and_engram_placement_of_qwen4_35b_a3b_on_4x_tesla_t4/nomtp2-262k/run-info.json) と [図](attachment/2026-12-04_141939_comparing_split_modes_mtp_and_engram_placement_of_qwen4_35b_a3b_on_4x_tesla_t4/nomtp2-262k/split-bench-ja.png)
 - [engram CPU run の結果](attachment/2026-12-04_141939_comparing_split_modes_mtp_and_engram_placement_of_qwen4_35b_a3b_on_4x_tesla_t4/engram-cpu/results-layer.json)（図は single モード起動失敗のため未生成）
 - [サーバ起動引数（MTP あり layer）](attachment/2026-12-04_141939_comparing_split_modes_mtp_and_engram_placement_of_qwen4_35b_a3b_on_4x_tesla_t4/mtp-262k/argv-layer.txt)
+- [Strata（改造版）の深度ラダー結果](attachment/2026-12-04_141939_comparing_split_modes_mtp_and_engram_placement_of_qwen4_35b_a3b_on_4x_tesla_t4/strata-262k/results-strata-ladder.json)、[run config](attachment/2026-12-04_141939_comparing_split_modes_mtp_and_engram_placement_of_qwen4_35b_a3b_on_4x_tesla_t4/strata-262k/run-config-qwen4-strata.json)、[計測スクリプト](attachment/2026-12-04_141939_comparing_split_modes_mtp_and_engram_placement_of_qwen4_35b_a3b_on_4x_tesla_t4/strata-262k/strata_ladder.py)
